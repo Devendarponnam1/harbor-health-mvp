@@ -20,8 +20,10 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { getCountries, getCountryCallingCode, parsePhoneNumberFromString } from "libphonenumber-js";
+import type { CountryCode } from "libphonenumber-js";
 import { api, formatDate } from "./api";
-import type { Appointment, AuthResult, Dashboard, MedicalRecord, User } from "./api";
+import type { Appointment, AuthResult, Dashboard, MedicalRecord, RegistrationChallenge, User } from "./api";
 
 type Page = "overview" | "appointments" | "records" | "wellness";
 type ChatMessage = { role: "assistant" | "user"; text: string };
@@ -32,6 +34,10 @@ const navigation: { id: Page; label: string; icon: typeof HeartPulse }[] = [
   { id: "records", label: "Medical records", icon: ClipboardList },
   { id: "wellness", label: "Wellness guide", icon: Heart },
 ];
+const countryNames = new Intl.DisplayNames(["en"], { type: "region" });
+const countries = getCountries()
+  .map((code) => ({ code, name: countryNames.of(code) ?? code, callingCode: getCountryCallingCode(code) }))
+  .sort((left, right) => left.name.localeCompare(right.name));
 
 function initials(name: string) {
   return name.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
@@ -83,26 +89,103 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (result: AuthResult)
   const [registering, setRegistering] = useState(false);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
+  const [country, setCountry] = useState<CountryCode>("US");
+  const [challenge, setChallenge] = useState<RegistrationChallenge | null>(null);
+  const [resendCountdown, setResendCountdown] = useState(0);
+
+  useEffect(() => {
+    setResendCountdown(challenge?.resend_after ?? 0);
+  }, [challenge?.resend_after]);
+
+  useEffect(() => {
+    if (resendCountdown <= 0) return;
+    const timer = window.setTimeout(() => setResendCountdown((value) => Math.max(0, value - 1)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendCountdown]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
     setWorking(true);
     const values = new FormData(event.currentTarget);
-    const body = registering
-      ? { name: values.get("name"), email: values.get("email"), password: values.get("password") }
-      : { email: values.get("email"), password: values.get("password") };
     try {
-      const result = await api<AuthResult>(registering ? "/api/auth/register" : "/api/auth/login", undefined, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
-      onAuthenticated(result);
+      if (registering) {
+        const password = String(values.get("password") ?? "");
+        if (password !== String(values.get("confirm_password") ?? "")) {
+          setError("Your passwords do not match.");
+          return;
+        }
+        const phone = parsePhoneNumberFromString(String(values.get("phone") ?? ""), country);
+        if (!phone?.isValid()) {
+          setError("Enter a valid mobile number for the selected country.");
+          return;
+        }
+        const started = await api<RegistrationChallenge>("/api/auth/register/start", undefined, {
+          method: "POST",
+          body: JSON.stringify({
+            first_name: values.get("first_name"),
+            last_name: values.get("last_name"),
+            phone_e164: phone.number,
+            email: values.get("email"),
+            password,
+            confirm_password: values.get("confirm_password"),
+          }),
+        });
+        setChallenge(started);
+      } else {
+        const result = await api<AuthResult>("/api/auth/login", undefined, {
+          method: "POST",
+          body: JSON.stringify({ email: values.get("email"), password: values.get("password") }),
+        });
+        onAuthenticated(result);
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Something went wrong.");
     } finally {
       setWorking(false);
     }
+  }
+
+  async function verifyCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!challenge) return;
+    setError("");
+    setWorking(true);
+    const values = new FormData(event.currentTarget);
+    try {
+      const result = await api<AuthResult>("/api/auth/register/verify", undefined, {
+        method: "POST",
+        body: JSON.stringify({ challenge_id: challenge.challenge_id, code: values.get("code") }),
+      });
+      onAuthenticated(result);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "We couldn't verify that code.");
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function resendCode() {
+    if (!challenge || resendCountdown > 0) return;
+    setError("");
+    setWorking(true);
+    try {
+      const updated = await api<RegistrationChallenge>("/api/auth/register/resend", undefined, {
+        method: "POST",
+        body: JSON.stringify({ challenge_id: challenge.challenge_id }),
+      });
+      setChallenge(updated);
+      setResendCountdown(updated.resend_after);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "We couldn't send another code.");
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  function changeRegistrationDetails() {
+    setChallenge(null);
+    setError("");
   }
 
   return (
@@ -124,18 +207,47 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (result: AuthResult)
         <div className="auth-form-wrap">
           <div className="mobile-brand"><span className="brand-mark"><HeartPulse size={20} /></span><span>harbor<span className="brand-light"> health</span></span></div>
           <div className="auth-form-heading">
-            <div className="eyebrow">{registering ? "LET'S GET YOU SET UP" : "WELCOME BACK"}</div>
-            <h2>{registering ? "Create your account" : "Good to see you."}</h2>
-            <p>{registering ? "A few details and you're on your way." : "Sign in to pick up where you left off."}</p>
+            <div className="eyebrow">{challenge ? "PHONE VERIFICATION" : registering ? "LET'S GET YOU SET UP" : "WELCOME BACK"}</div>
+            <h2>{challenge ? "Check your messages" : registering ? "Create your account" : "Good to see you."}</h2>
+            <p>{challenge ? `Enter the six-digit code sent to ${challenge.destination}. It expires in five minutes.` : registering ? "A few details and you're on your way." : "Sign in to pick up where you left off."}</p>
           </div>
-          <form onSubmit={submit} className="form-stack">
-            {registering && <label>Your name<input name="name" placeholder="Alex Morgan" minLength={2} required autoComplete="name" /></label>}
-            <label>Email address<input name="email" placeholder="you@example.com" type="email" required autoComplete="email" /></label>
-            <label>Password<input name="password" placeholder={registering ? "At least 10 characters" : "Your password"} type="password" minLength={registering ? 10 : 1} required autoComplete={registering ? "new-password" : "current-password"} /></label>
-            {error && <div className="form-error" role="alert">{error}</div>}
-            <button className="button button-primary button-wide" disabled={working}>{working ? "One moment…" : registering ? "Create account" : "Sign in"}<ChevronRight size={17} /></button>
-          </form>
-          <div className="auth-switch">{registering ? "Already have an account?" : "New to Harbor?"} <button type="button" onClick={() => { setError(""); setRegistering(!registering); }}>{registering ? "Sign in" : "Create an account"}</button></div>
+          {challenge ? (
+            <form onSubmit={verifyCode} className="form-stack">
+              <label>Verification code<input name="code" placeholder="000000" inputMode="numeric" pattern="[0-9]{6}" minLength={6} maxLength={6} autoComplete="one-time-code" required autoFocus /></label>
+              {error && <div className="form-error" role="alert">{error}</div>}
+              <button className="button button-primary button-wide" disabled={working}>{working ? "Checking…" : "Verify phone"}<ChevronRight size={17} /></button>
+              <div className="otp-actions">
+                <button type="button" onClick={() => void resendCode()} disabled={working || resendCountdown > 0}>{resendCountdown > 0 ? `Resend code in ${resendCountdown}s` : "Send a new code"}</button>
+                <button type="button" onClick={changeRegistrationDetails} disabled={working}>Change details</button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={submit} className="form-stack">
+              {registering && (
+                <>
+                  <div className="name-fields">
+                    <label>First name<input name="first_name" placeholder="Alex" minLength={1} maxLength={80} required autoComplete="given-name" /></label>
+                    <label>Last name<input name="last_name" placeholder="Morgan" minLength={1} maxLength={80} required autoComplete="family-name" /></label>
+                  </div>
+                  <div className="phone-fields">
+                    <label>Country
+                      <select value={country} onChange={(event) => setCountry(event.target.value as CountryCode)} autoComplete="country">
+                        {countries.map((item) => <option key={item.code} value={item.code}>{item.name} (+{item.callingCode})</option>)}
+                      </select>
+                    </label>
+                    <label>Mobile number<input name="phone" placeholder="555 123 4567" type="tel" required autoComplete="tel-national" /></label>
+                  </div>
+                </>
+              )}
+              <label>Email address<input name="email" placeholder="you@example.com" type="email" required autoComplete="email" /></label>
+              <label>Password<input name="password" placeholder={registering ? "At least 10 characters" : "Your password"} type="password" minLength={registering ? 10 : 1} maxLength={128} required autoComplete={registering ? "new-password" : "current-password"} /></label>
+              {registering && <label>Confirm password<input name="confirm_password" placeholder="Enter your password again" type="password" minLength={10} maxLength={128} required autoComplete="new-password" /></label>}
+              {error && <div className="form-error" role="alert">{error}</div>}
+              <button className="button button-primary button-wide" disabled={working}>{working ? registering ? "Sending secure code…" : "Signing in…" : registering ? "Continue with phone verification" : "Sign in"}<ChevronRight size={17} /></button>
+              {registering && <p className="form-hint"><ShieldCheck size={14} /> We’ll send a one-time code by SMS. Message rates may apply.</p>}
+            </form>
+          )}
+          {!challenge && <div className="auth-switch">{registering ? "Already have an account?" : "New to Harbor?"} <button type="button" onClick={() => { setError(""); setRegistering(!registering); }}>{registering ? "Sign in" : "Create an account"}</button></div>}
           <div className="auth-note"><ShieldCheck size={15} /> Your personal health space is protected</div>
         </div>
         <span className="auth-footer">Harbor Health is a care organization demo and not a substitute for professional medical advice.</span>

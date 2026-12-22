@@ -1,12 +1,15 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import phonenumbers
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-class RegisterRequest(BaseModel):
-    name: str = Field(min_length=2, max_length=120)
+class RegistrationStartRequest(BaseModel):
+    first_name: str = Field(min_length=1, max_length=80)
+    last_name: str = Field(min_length=1, max_length=80)
     email: str = Field(min_length=5, max_length=255)
     password: str = Field(min_length=10, max_length=128)
+    confirm_password: str = Field(min_length=10, max_length=128)
 
     @field_validator("email")
     @classmethod
@@ -15,6 +18,51 @@ class RegisterRequest(BaseModel):
         if "@" not in normalized or "." not in normalized.rsplit("@", 1)[-1]:
             raise ValueError("Enter a valid email address")
         return normalized
+
+    @field_validator("first_name", "last_name")
+    @classmethod
+    def normalize_names(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if not normalized:
+            raise ValueError("Name is required")
+        return normalized
+
+    @field_validator("phone_e164")
+    @classmethod
+    def normalize_phone(cls, value: str) -> str:
+        try:
+            parsed = phonenumbers.parse(value.strip(), None)
+        except phonenumbers.NumberParseException as exc:
+            raise ValueError("Enter a valid international mobile number with country code") from exc
+        if not phonenumbers.is_valid_number(parsed) or phonenumbers.number_type(parsed) not in (
+            phonenumbers.PhoneNumberType.MOBILE,
+            phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE,
+        ):
+            raise ValueError("Enter a valid mobile number for the selected country")
+        return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+
+    phone_e164: str = Field(min_length=8, max_length=20)
+
+    @model_validator(mode="after")
+    def passwords_match(self):
+        if self.password != self.confirm_password:
+            raise ValueError("Passwords do not match")
+        return self
+
+
+class RegistrationResendRequest(BaseModel):
+    challenge_id: str = Field(min_length=36, max_length=36)
+
+
+class RegistrationVerifyRequest(RegistrationResendRequest):
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+class RegistrationChallengeView(BaseModel):
+    challenge_id: str
+    expires_in: int
+    resend_after: int
+    destination: str
 
 
 class LoginRequest(BaseModel):
@@ -26,6 +74,9 @@ class UserView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
     name: str
+    first_name: str | None = None
+    last_name: str | None = None
+    phone_e164: str | None = None
     email: str
 
 

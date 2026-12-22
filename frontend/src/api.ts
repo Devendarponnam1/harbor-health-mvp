@@ -1,4 +1,11 @@
-export type User = { id: number; name: string; email: string };
+export type User = {
+  id: number;
+  name: string;
+  first_name?: string | null;
+  last_name?: string | null;
+  phone_e164?: string | null;
+  email: string;
+};
 export type Appointment = {
   id: number;
   clinician: string;
@@ -22,6 +29,12 @@ export type Dashboard = {
   record_count: number;
 };
 export type AuthResult = { access_token: string; user: User };
+export type RegistrationChallenge = {
+  challenge_id: string;
+  expires_in: number;
+  resend_after: number;
+  destination: string;
+};
 
 export async function api<T>(
   path: string,

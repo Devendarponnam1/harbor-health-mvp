@@ -6,7 +6,7 @@ Harbor Health is a standalone healthcare MVP for personal appointment and record
 
 ## What’s included
 
-- Account registration and sign-in with scrypt password hashes and signed, expiring JWTs.
+- Account registration with first/last name, country-aware phone entry, and AWS SNS one-time SMS verification; sign-in uses scrypt password hashes and signed, expiring JWTs.
 - Personal dashboard with upcoming appointments, record counts, and recent notes.
 - Create and view appointments and personal medical-record notes.
 - Authenticated WebSocket notifications that refresh the dashboard when an appointment is added.
@@ -16,11 +16,13 @@ Harbor Health is a standalone healthcare MVP for personal appointment and record
 
 ## Run locally with Docker Compose
 
-Requirements: Docker Desktop (or Docker Engine) with Compose.
+Requirements: Docker Desktop (or Docker Engine) with Compose. On Windows, Docker Desktop commonly needs WSL 2 or Hyper-V enabled; enabling these Windows features may require administrator rights and a restart.
 
 ```powershell
 Copy-Item .env.example .env
-# Edit .env and use unique secrets; keep the PostgreSQL password URL-safe (letters/numbers).
+# Generate OTP_SECRET with: python -c "import secrets; print(secrets.token_urlsafe(32))"
+# Edit .env, set OTP_SECRET and AWS SNS credentials, and use unique application/database secrets.
+# Keep the PostgreSQL password URL-safe (letters/numbers).
 docker compose up --build
 ```
 
@@ -38,18 +40,26 @@ To remove the local database volume as well (this permanently deletes demo data)
 docker compose down --volumes
 ```
 
+### SMS verification setup
+
+Registration sends a six-digit verification code through Amazon SNS. Set `AWS_REGION` and provide AWS credentials through environment variables in `.env`; never commit `.env` or paste credentials into source control. The API requires a unique `OTP_SECRET` of at least 32 characters to HMAC-hash codes at rest. Codes expire after five minutes, are single-use, allow five verification attempts, and have a 60-second resend cooldown with a maximum of three sends per phone number or email address per hour. Test-only fake SMS delivery exists only in the automated test suite.
+
+New SNS accounts commonly start in the SMS sandbox. Verify each permitted recipient number in the SNS console before testing delivery. Production SMS requires requesting production access and setting appropriate spending limits, origination identity, and regional permissions. A successful local API startup does not guarantee AWS accepted a message; if credentials, region, account access, or destination eligibility is wrong, registration reports an SMS configuration/delivery error. For deployed AWS workloads, prefer a scoped IAM role over long-lived access keys.
+
 ## Run without Docker
 
-You need Python 3.12+, Node.js 20+, and PostgreSQL. From the project root, configure the backend environment, install dependencies, and start the API:
+You need Python 3.12+ and Node.js 20+. PostgreSQL is optional for local development; without `DATABASE_URL`, the API uses a local SQLite file. To use the Compose-style PostgreSQL database, provide a running PostgreSQL instance and its connection URL. Configure the environment and start the API:
 
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-$env:DATABASE_URL = "postgresql+psycopg://harbor:your-password@localhost:5432/harbor"
-$env:JWT_SECRET = "replace-with-a-long-random-secret"
-uvicorn app.main:app --reload
+Copy-Item ..\.env.example ..\.env
+# Set unique JWT_SECRET and OTP_SECRET values in ..\.env; add AWS credentials for SNS.
+# Optional PostgreSQL; omit to use local SQLite:
+# $env:DATABASE_URL = "postgresql+psycopg://harbor:your-password@localhost:5432/harbor"
+uvicorn app.main:app --reload --env-file ..\.env
 ```
 
 In another terminal:
@@ -76,7 +86,7 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-The API tests use an isolated in-memory SQLite database. SQLite is test-only; the Compose stack and documented local run use PostgreSQL.
+The API tests use an isolated in-memory SQLite database and a fake SMS provider; they never send messages. The Docker Compose stack uses PostgreSQL. A local run without `DATABASE_URL` uses `backend\healthcare.db`.
 
 ## Security and production notes
 

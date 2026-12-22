@@ -1,22 +1,39 @@
-from datetime import datetime, timezone
+import hashlib
+import hmac
+import os
+import secrets
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models, schemas
-from .database import Base, engine, get_db
+from .database import engine, ensure_schema, get_db
 from .realtime import manager
 from .security import create_access_token, hash_password, read_access_token, verify_password
+from .sms import SmsConfigurationError, SmsDeliveryError, send_verification_sms
 from .wellness import answer_wellness
+
+
+OTP_TTL_SECONDS = 5 * 60
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_SENDS_PER_HOUR = 3
+OTP_MAX_ATTEMPTS = 5
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    ensure_schema(engine)
     yield
 
 
@@ -53,13 +70,284 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/auth/register", response_model=schemas.AuthResponse, status_code=201)
-def register(payload: schemas.RegisterRequest, db: DbSession) -> schemas.AuthResponse:
-    if db.scalar(select(models.User).where(models.User.email == payload.email)):
-        raise HTTPException(status_code=409, detail="An account with this email already exists")
-    user = models.User(name=payload.name.strip(), email=payload.email, password_hash=hash_password(payload.password))
-    db.add(user)
+def _otp_secret() -> bytes:
+    secret = os.getenv("OTP_SECRET", "")
+    if len(secret) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="SMS verification is not configured. Set OTP_SECRET to a random value of at least 32 characters.",
+        )
+    return secret.encode("utf-8")
+
+
+def _otp_digest(challenge_id: str, code: str, secret: bytes) -> str:
+    return hmac.new(secret, f"{challenge_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def _masked_phone(phone_e164: str) -> str:
+    return f"{phone_e164[:3]}••••{phone_e164[-4:]}"
+
+
+def _cleanup_old_challenges(db: Session, now: datetime) -> None:
+    cutoff = now - timedelta(days=1)
+    old_challenges = select(models.OtpChallenge.id).where(
+        or_(
+            models.OtpChallenge.expires_at < cutoff,
+            models.OtpChallenge.consumed_at < cutoff,
+            models.OtpChallenge.locked_at < cutoff,
+        )
+    )
+    db.execute(
+        delete(models.OtpSendAttempt).where(
+            or_(
+                models.OtpSendAttempt.sent_at < cutoff,
+                models.OtpSendAttempt.challenge_id.in_(old_challenges),
+            )
+        )
+    )
+    db.execute(delete(models.OtpChallenge).where(models.OtpChallenge.id.in_(old_challenges)))
     db.commit()
+
+
+def _check_send_limits(db: Session, email: str, phone_e164: str, now: datetime) -> None:
+    window_start = now - timedelta(hours=1)
+    phone_sends = db.scalar(
+        select(func.count())
+        .select_from(models.OtpSendAttempt)
+        .where(
+            models.OtpSendAttempt.phone_e164 == phone_e164,
+            models.OtpSendAttempt.sent_at >= window_start,
+        )
+    ) or 0
+    email_sends = db.scalar(
+        select(func.count())
+        .select_from(models.OtpSendAttempt)
+        .where(models.OtpSendAttempt.email == email, models.OtpSendAttempt.sent_at >= window_start)
+    ) or 0
+    if max(phone_sends, email_sends) >= OTP_MAX_SENDS_PER_HOUR:
+        raise HTTPException(status_code=429, detail="Too many code requests. Try again in about an hour.")
+
+    latest = db.scalar(
+        select(models.OtpSendAttempt)
+        .where(
+            or_(
+                models.OtpSendAttempt.phone_e164 == phone_e164,
+                models.OtpSendAttempt.email == email,
+            )
+        )
+        .order_by(models.OtpSendAttempt.sent_at.desc())
+        .limit(1)
+    )
+    if latest:
+        elapsed = int((now - latest.sent_at).total_seconds())
+        if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+            wait_seconds = OTP_RESEND_COOLDOWN_SECONDS - max(0, elapsed)
+            raise HTTPException(
+                status_code=429,
+                detail=f"Please wait {wait_seconds} seconds before requesting another code.",
+            )
+
+
+def _send_otp(db: Session, challenge: models.OtpChallenge, now: datetime) -> None:
+    secret = _otp_secret()
+    _check_send_limits(db, challenge.email, challenge.phone_e164, now)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    challenge.code_hash = _otp_digest(challenge.id, code, secret)
+    challenge.expires_at = now + timedelta(seconds=OTP_TTL_SECONDS)
+    challenge.attempts = 0
+    challenge.locked_at = None
+    challenge.delivery_failed = False
+    attempt = models.OtpSendAttempt(
+        challenge_id=challenge.id,
+        email=challenge.email,
+        phone_e164=challenge.phone_e164,
+        sent_at=now,
+        succeeded=False,
+    )
+    db.add(attempt)
+    db.commit()
+    try:
+        send_verification_sms(challenge.phone_e164, code)
+    except SmsConfigurationError as exc:
+        challenge.delivery_failed = True
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="SMS verification is unavailable. Configure AWS_REGION and AWS credentials, then check SNS SMS sandbox or production access.",
+        ) from exc
+    except SmsDeliveryError as exc:
+        challenge.delivery_failed = True
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="Amazon SNS did not accept the SMS request. Check AWS credentials, region, account SMS limits, and destination eligibility.",
+        ) from exc
+    attempt.succeeded = True
+    db.commit()
+
+
+def _challenge_response(
+    db: Session,
+    challenge: models.OtpChallenge,
+    now: datetime,
+) -> schemas.RegistrationChallengeView:
+    latest = db.scalar(
+        select(models.OtpSendAttempt)
+        .where(models.OtpSendAttempt.challenge_id == challenge.id)
+        .order_by(models.OtpSendAttempt.sent_at.desc())
+        .limit(1)
+    )
+    resend_after = 0
+    if latest:
+        elapsed = int((now - latest.sent_at).total_seconds())
+        resend_after = max(0, OTP_RESEND_COOLDOWN_SECONDS - max(0, elapsed))
+    return schemas.RegistrationChallengeView(
+        challenge_id=challenge.id,
+        expires_in=max(0, int((challenge.expires_at - now).total_seconds())),
+        resend_after=resend_after,
+        destination=_masked_phone(challenge.phone_e164),
+    )
+
+
+@app.post("/api/auth/register/start", response_model=schemas.RegistrationChallengeView, status_code=202)
+def start_registration(
+    payload: schemas.RegistrationStartRequest,
+    db: DbSession,
+) -> schemas.RegistrationChallengeView:
+    _otp_secret()
+    now = utc_now()
+    _cleanup_old_challenges(db, now)
+    existing_user = db.scalar(
+        select(models.User).where(
+            or_(
+                models.User.email == payload.email,
+                models.User.phone_e164 == payload.phone_e164,
+            )
+        )
+    )
+    if existing_user:
+        raise HTTPException(
+            status_code=409,
+            detail="An account already uses these registration details. Sign in or use different details.",
+        )
+
+    active = db.scalar(
+        select(models.OtpChallenge)
+        .where(
+            or_(
+                models.OtpChallenge.email == payload.email,
+                models.OtpChallenge.phone_e164 == payload.phone_e164,
+            ),
+            models.OtpChallenge.expires_at > now,
+            models.OtpChallenge.consumed_at.is_(None),
+            models.OtpChallenge.locked_at.is_(None),
+        )
+        .order_by(models.OtpChallenge.created_at.desc())
+        .limit(1)
+    )
+    if active:
+        same_details = (
+            active.email == payload.email
+            and active.phone_e164 == payload.phone_e164
+            and active.first_name == payload.first_name
+            and active.last_name == payload.last_name
+            and verify_password(payload.password, active.password_hash)
+        )
+        if not same_details:
+            raise HTTPException(
+                status_code=409,
+                detail="An active registration is already awaiting phone verification.",
+            )
+        if active.delivery_failed:
+            _send_otp(db, active, now)
+        return _challenge_response(db, active, now)
+
+    _check_send_limits(db, payload.email, payload.phone_e164, now)
+    challenge = models.OtpChallenge(
+        id=str(uuid4()),
+        first_name=payload.first_name,
+        last_name=payload.last_name,
+        email=payload.email,
+        phone_e164=payload.phone_e164,
+        password_hash=hash_password(payload.password),
+        code_hash="pending",
+        created_at=now,
+        expires_at=now,
+    )
+    db.add(challenge)
+    db.commit()
+    _send_otp(db, challenge, now)
+    return _challenge_response(db, challenge, now)
+
+
+@app.post("/api/auth/register/resend", response_model=schemas.RegistrationChallengeView)
+def resend_registration_code(
+    payload: schemas.RegistrationResendRequest,
+    db: DbSession,
+) -> schemas.RegistrationChallengeView:
+    now = utc_now()
+    challenge = db.get(models.OtpChallenge, payload.challenge_id)
+    if not challenge or challenge.consumed_at or challenge.locked_at or challenge.expires_at <= now:
+        raise HTTPException(status_code=400, detail="This verification request has expired. Start registration again.")
+    _send_otp(db, challenge, now)
+    return _challenge_response(db, challenge, now)
+
+
+@app.post("/api/auth/register/verify", response_model=schemas.AuthResponse)
+def verify_registration_code(
+    payload: schemas.RegistrationVerifyRequest,
+    db: DbSession,
+) -> schemas.AuthResponse:
+    now = utc_now()
+    challenge = db.get(models.OtpChallenge, payload.challenge_id)
+    if not challenge or challenge.consumed_at or challenge.expires_at <= now:
+        raise HTTPException(status_code=400, detail="This verification code has expired. Request a new one.")
+    if challenge.locked_at or challenge.attempts >= OTP_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many incorrect codes. Start registration again.")
+
+    expected_hash = _otp_digest(challenge.id, payload.code, _otp_secret())
+    if not hmac.compare_digest(challenge.code_hash, expected_hash):
+        challenge.attempts += 1
+        if challenge.attempts >= OTP_MAX_ATTEMPTS:
+            challenge.locked_at = now
+        db.commit()
+        if challenge.locked_at:
+            raise HTTPException(status_code=429, detail="Too many incorrect codes. Start registration again.")
+        raise HTTPException(status_code=400, detail="That code is not correct. Check the message and try again.")
+
+    if db.scalar(
+        select(models.User).where(
+            or_(
+                models.User.email == challenge.email,
+                models.User.phone_e164 == challenge.phone_e164,
+            )
+        )
+    ):
+        challenge.consumed_at = now
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail="An account already uses these registration details. Sign in instead.",
+        )
+
+    user = models.User(
+        name=f"{challenge.first_name} {challenge.last_name}",
+        first_name=challenge.first_name,
+        last_name=challenge.last_name,
+        email=challenge.email,
+        phone_e164=challenge.phone_e164,
+        password_hash=challenge.password_hash,
+    )
+    challenge.consumed_at = now
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="An account already uses these registration details. Sign in instead.",
+        ) from exc
     db.refresh(user)
     return schemas.AuthResponse(access_token=create_access_token(user.id), user=user)
 
