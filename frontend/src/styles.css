@@ -50,11 +50,6 @@ button { cursor: pointer; }
 .name-fields, .phone-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .phone-fields { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
 .phone-fields select { padding-right: 7px; text-overflow: ellipsis; }
-.form-hint { display: flex; align-items: flex-start; gap: 7px; margin: -4px 0 0; color: #8a9890; font-size: 10px; line-height: 1.5; }
-.form-hint svg { flex: 0 0 auto; color: #78a187; }
-.otp-actions { display: flex; justify-content: space-between; gap: 12px; }
-.otp-actions button { padding: 4px 0; border: 0; background: transparent; color: #398065; font-size: 11px; font-weight: 600; }
-.otp-actions button:disabled { color: #9aa8a0; cursor: default; }
 input::placeholder, textarea::placeholder { color: #b1bbb5; }
 .button { border: 0; border-radius: 9px; min-height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 9px; padding: 0 17px; font-size: 11px; font-weight: 600; transition: transform .15s, background .15s; }
 .button:hover { transform: translateY(-1px); }

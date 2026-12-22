@@ -4,7 +4,7 @@ import phonenumbers
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-class RegistrationStartRequest(BaseModel):
+class RegistrationRequest(BaseModel):
     first_name: str = Field(min_length=1, max_length=80)
     last_name: str = Field(min_length=1, max_length=80)
     email: str = Field(min_length=5, max_length=255)
@@ -48,21 +48,6 @@ class RegistrationStartRequest(BaseModel):
         if self.password != self.confirm_password:
             raise ValueError("Passwords do not match")
         return self
-
-
-class RegistrationResendRequest(BaseModel):
-    challenge_id: str = Field(min_length=36, max_length=36)
-
-
-class RegistrationVerifyRequest(RegistrationResendRequest):
-    code: str = Field(pattern=r"^\d{6}$")
-
-
-class RegistrationChallengeView(BaseModel):
-    challenge_id: str
-    expires_in: int
-    resend_after: int
-    destination: str
 
 
 class LoginRequest(BaseModel):

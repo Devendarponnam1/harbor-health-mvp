@@ -6,23 +6,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import main as main_module
 from app.database import Base, get_db
 from app.main import app
-from app.sms import SmsDeliveryError
-
-
-_sent_codes: list[tuple[str, str]] = []
 
 
 @pytest.fixture
 def client(monkeypatch):
-    _sent_codes.clear()
-    monkeypatch.setenv("OTP_SECRET", "test-only-otp-secret-that-is-long-enough")
-    monkeypatch.setattr(
-        "app.main.send_verification_sms",
-        lambda phone, code: _sent_codes.append((phone, code)),
-    )
     test_engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -61,32 +50,13 @@ def registration_payload(
     }
 
 
-def start_registration(
-    client: TestClient,
-    email: str = "alex@example.com",
-    phone_e164: str = "+14155552671",
-) -> dict:
-    response = client.post(
-        "/api/auth/register/start",
-        json=registration_payload(email, phone_e164),
-    )
-    assert response.status_code == 202
-    return response.json()
-
-
 def register(
     client: TestClient,
     email: str = "alex@example.com",
     phone_e164: str = "+14155552671",
 ) -> dict:
-    challenge = start_registration(client, email, phone_e164)
-    assert _sent_codes[-1][0] == phone_e164
-    assert challenge["destination"] != phone_e164
-    response = client.post(
-        "/api/auth/register/verify",
-        json={"challenge_id": challenge["challenge_id"], "code": _sent_codes[-1][1]},
-    )
-    assert response.status_code == 200
+    response = client.post("/api/auth/register", json=registration_payload(email, phone_e164))
+    assert response.status_code == 201
     return response.json()
 
 
@@ -207,95 +177,19 @@ def test_wellness_response_uses_non_diagnostic_safety_language(client: TestClien
 def test_registration_rejects_mismatched_passwords_and_invalid_phone(client: TestClient) -> None:
     mismatch = registration_payload()
     mismatch["confirm_password"] = "different-password"
-    assert client.post("/api/auth/register/start", json=mismatch).status_code == 422
+    assert client.post("/api/auth/register", json=mismatch).status_code == 422
 
     invalid_phone = registration_payload(phone_e164="+19999999999")
-    assert client.post("/api/auth/register/start", json=invalid_phone).status_code == 422
+    assert client.post("/api/auth/register", json=invalid_phone).status_code == 422
 
     landline = registration_payload(phone_e164="+442079460018")
-    assert client.post("/api/auth/register/start", json=landline).status_code == 422
+    assert client.post("/api/auth/register", json=landline).status_code == 422
 
 
-def test_registration_code_expires_and_cannot_be_reused(client: TestClient, monkeypatch) -> None:
-    challenge = start_registration(client)
-    code = _sent_codes[-1][1]
-    sent_at = main_module.utc_now()
-    monkeypatch.setattr(main_module, "utc_now", lambda: sent_at + timedelta(minutes=6))
-    expired = client.post(
-        "/api/auth/register/verify",
-        json={"challenge_id": challenge["challenge_id"], "code": code},
-    )
-    assert expired.status_code == 400
+def test_registration_rejects_duplicate_email_or_phone(client: TestClient) -> None:
+    register(client)
+    duplicate_email = registration_payload(phone_e164="+12025550123")
+    assert client.post("/api/auth/register", json=duplicate_email).status_code == 409
 
-    monkeypatch.setattr(main_module, "utc_now", lambda: sent_at)
-    first_verification = client.post(
-        "/api/auth/register/verify",
-        json={"challenge_id": challenge["challenge_id"], "code": code},
-    )
-    assert first_verification.status_code == 200
-    reused = client.post(
-        "/api/auth/register/verify",
-        json={"challenge_id": challenge["challenge_id"], "code": code},
-    )
-    assert reused.status_code == 400
-
-
-def test_registration_code_locks_after_five_incorrect_attempts(client: TestClient) -> None:
-    challenge = start_registration(client)
-    wrong_code = "111111" if _sent_codes[-1][1] != "111111" else "222222"
-    attempts = [
-        client.post(
-            "/api/auth/register/verify",
-            json={"challenge_id": challenge["challenge_id"], "code": wrong_code},
-        ).status_code
-        for _ in range(5)
-    ]
-    assert attempts == [400, 400, 400, 400, 429]
-    correct = client.post(
-        "/api/auth/register/verify",
-        json={"challenge_id": challenge["challenge_id"], "code": _sent_codes[-1][1]},
-    )
-    assert correct.status_code == 429
-
-
-def test_resend_cooldown_and_hourly_limit(client: TestClient, monkeypatch) -> None:
-    challenge = start_registration(client)
-    immediate = client.post(
-        "/api/auth/register/resend",
-        json={"challenge_id": challenge["challenge_id"]},
-    )
-    assert immediate.status_code == 429
-
-    sent_at = main_module.utc_now()
-    for offset in (61, 122):
-        monkeypatch.setattr(main_module, "utc_now", lambda offset=offset: sent_at + timedelta(seconds=offset))
-        resent = client.post(
-            "/api/auth/register/resend",
-            json={"challenge_id": challenge["challenge_id"]},
-        )
-        assert resent.status_code == 200
-
-    monkeypatch.setattr(main_module, "utc_now", lambda: sent_at + timedelta(seconds=183))
-    limited = client.post(
-        "/api/auth/register/resend",
-        json={"challenge_id": challenge["challenge_id"]},
-    )
-    assert limited.status_code == 429
-
-
-def test_registration_reports_sns_delivery_failure_without_exposing_code(client: TestClient, monkeypatch) -> None:
-    def fail_delivery(_phone: str, _code: str) -> None:
-        raise SmsDeliveryError("test provider failure")
-
-    monkeypatch.setattr("app.main.send_verification_sms", fail_delivery)
-    response = client.post("/api/auth/register/start", json=registration_payload())
-    assert response.status_code == 503
-    assert _sent_codes == []
-    assert "SNS" in response.json()["detail"]
-
-
-def test_registration_requires_an_otp_secret(client: TestClient, monkeypatch) -> None:
-    monkeypatch.delenv("OTP_SECRET")
-    response = client.post("/api/auth/register/start", json=registration_payload())
-    assert response.status_code == 503
-    assert "OTP_SECRET" in response.json()["detail"]
+    duplicate_phone = registration_payload(email="sam@example.com")
+    assert client.post("/api/auth/register", json=duplicate_phone).status_code == 409

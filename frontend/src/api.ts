@@ -29,12 +29,6 @@ export type Dashboard = {
   record_count: number;
 };
 export type AuthResult = { access_token: string; user: User };
-export type RegistrationChallenge = {
-  challenge_id: string;
-  expires_in: number;
-  resend_after: number;
-  destination: string;
-};
 
 export async function api<T>(
   path: string,

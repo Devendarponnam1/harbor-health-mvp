@@ -37,3 +37,5 @@ def ensure_schema(target_engine) -> None:
         connection.execute(
             text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_phone_e164 ON users (phone_e164)")
         )
+        connection.execute(text("DROP TABLE IF EXISTS otp_send_attempts"))
+        connection.execute(text("DROP TABLE IF EXISTS otp_challenges"))
