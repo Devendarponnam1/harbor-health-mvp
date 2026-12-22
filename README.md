@@ -1,18 +1,32 @@
-# Harbor Health
+# Harbor Health — Healthcare Portal Demo
 
-Harbor Health is a standalone healthcare MVP for personal appointment and record organization. It includes a React + TypeScript web app, FastAPI service, PostgreSQL database, JWT authentication, account-scoped data, WebSocket appointment notifications, and an optional AI-backed general-wellness guide.
+A full-stack healthcare portal demo for organizing appointments and personal records. Built with React, TypeScript, FastAPI, SQLAlchemy, and PostgreSQL, it includes account-scoped data, live appointment updates, mobile-number verification, and a non-diagnostic wellness guide.
 
 > **Demo only:** This project is not a medical device or a production healthcare system. Do not enter real patient information. It has not been assessed for HIPAA or other regulatory compliance, and it does not replace professional medical advice, diagnosis, or treatment.
 
+## Screenshots
+
+These screenshots were captured from the running app. Dashboard content is synthetic demo data; no real patient information or credentials are shown.
+
+| Sign in | Registration |
+|:--:|:--:|
+| ![Harbor Health sign-in screen](docs/screenshots/01-sign-in.png) | ![Registration form with country calling-code selector](docs/screenshots/02-registration.png) |
+
+**Dashboard with synthetic demo data**
+
+![Harbor Health dashboard showing sample appointments and records](docs/screenshots/03-dashboard-demo.png)
+
 ## What’s included
 
-- Account registration with first/last name, country-aware phone entry, and AWS SNS one-time SMS verification; sign-in uses scrypt password hashes and signed, expiring JWTs.
+- Registration with first/last name, searchable country/calling-code selection, E.164 mobile validation, password confirmation, and AWS SNS SMS OTP verification.
+- OTP codes are HMAC-hashed at rest, expire after five minutes, are single-use, and have resend cooldown, hourly send limits, and attempt lockout.
+- Sign-in uses scrypt password hashes and signed, expiring JWTs.
 - Personal dashboard with upcoming appointments, record counts, and recent notes.
 - Create and view appointments and personal medical-record notes.
 - Authenticated WebSocket notifications that refresh the dashboard when an appointment is added.
 - Wellness guide with an optional OpenAI-compatible chat-completions integration, a no-credential general-wellness fallback, and urgent-symptom escalation language.
 - Docker Compose services for PostgreSQL, API, and web app.
-- Focused API tests for authentication, user data isolation, appointment validation, and wellness safety language.
+- Focused API tests for verified registration, OTP expiry/cooldown/lockout, phone validation, user data isolation, appointments, and wellness safety language.
 
 ## Run locally with Docker Compose
 
@@ -91,6 +105,6 @@ The API tests use an isolated in-memory SQLite database and a fake SMS provider;
 ## Security and production notes
 
 - Use unique, high-entropy values for `POSTGRES_PASSWORD` and `JWT_SECRET`. Do not deploy the example defaults.
-- This MVP uses a browser-stored bearer token and has no refresh flow, MFA, audit log, rate limiting, account recovery, encryption-at-rest configuration, clinical review workflow, or production secret manager.
+- This MVP uses a browser-stored bearer token and has no refresh flow, MFA, audit log, general login/API rate limiting, account recovery, encryption-at-rest configuration, clinical review workflow, or production secret manager. OTP sending is rate-limited separately.
 - The WebSocket event manager is process-local; use a shared pub/sub service if deploying multiple API workers or replicas.
 - Apply migrations, privacy/security review, compliance controls, backups, monitoring, and deployment hardening before any real-world use.
